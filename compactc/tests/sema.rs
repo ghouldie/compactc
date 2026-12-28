@@ -5185,7 +5185,7 @@ fn inlining_rejects_combined_statement_depth_beyond_the_parser_limit() {
         nested("outer = inner(v);")
     );
     let text = with_functions(&functions, "x = outer(1);");
-    let (_, _, analyzed) = lower("inline-depth.va", &text);
+    let (out, _, analyzed) = lower("inline-depth.va", &text);
     let diagnostics: Vec<_> = analyzed.diagnostics().iter().collect();
     assert!(
         diagnostics.iter().any(|diagnostic| {
@@ -5193,7 +5193,7 @@ fn inlining_rejects_combined_statement_depth_beyond_the_parser_limit() {
                 && diagnostic.message.contains("statements nest more than 128 levels deep")
         }),
         "{}",
-        analyzed.render(&lower("inline-depth.va", &text).0)
+        analyzed.render(&out)
     );
 }
 
