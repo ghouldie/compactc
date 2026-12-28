@@ -5290,6 +5290,61 @@ fn visit_statement_calls(stmt: &Stmt, visit: &mut impl FnMut(Function, usize)) {
 /// What the variables of an analog function are in one inlined call.
 type Copies = HashMap<VarId, VarId>;
 
+/// The parser's statement nesting limit. Inlining must keep the combined
+/// caller and callee tree within the same bound.
+const MAX_INLINED_STATEMENT_DEPTH: usize = 128;
+
+/// Maximum statement nesting below a statement, counting that statement.
+fn statement_depth(statement: &Stmt) -> usize {
+    let child_depth = match &statement.kind {
+        StmtKind::Block(statements) => statements_depth(statements),
+        StmtKind::If { arms, otherwise } => arms
+            .iter()
+            .map(|arm| statement_depth(&arm.statement))
+            .chain(otherwise.iter().map(|statement| statement_depth(statement)))
+            .max()
+            .unwrap_or(0),
+        StmtKind::Case { items, .. } => items
+            .iter()
+            .map(|item| match item {
+                CaseItem::Labels { statement, .. } | CaseItem::Default(statement) => {
+                    statement_depth(statement)
+                }
+            })
+            .max()
+            .unwrap_or(0),
+        StmtKind::Loop(loop_stmt) => loop_stmt
+            .initial
+            .iter()
+            .chain(loop_stmt.step.iter())
+            .chain(std::iter::once(&loop_stmt.body))
+            .map(|statement| statement_depth(statement))
+            .chain(std::iter::once(statements_depth(&loop_stmt.condition_steps)))
+            .max()
+            .unwrap_or(0),
+        StmtKind::Null
+        | StmtKind::Assignment { .. }
+        | StmtKind::Contribution { .. }
+        | StmtKind::Task(_)
+        | StmtKind::Invalid => 0,
+    };
+    1 + child_depth
+}
+
+/// Maximum depth of a statement list, whose members are at the same level.
+fn statements_depth(statements: &[Stmt]) -> usize {
+    statements.iter().map(statement_depth).max().unwrap_or(0)
+}
+
+/// The function's outer block is removed when it is inlined, so do not
+/// count that wrapper against the parser's statement-depth limit.
+fn inlined_body_depth(statement: &Stmt) -> usize {
+    match &statement.kind {
+        StmtKind::Block(statements) => statements_depth(statements),
+        _ => statement_depth(statement),
+    }
+}
+
 fn copied(copies: &Copies, variable: VarId) -> VarId {
     copies.get(&variable).copied().unwrap_or(variable)
 }
@@ -5449,14 +5504,14 @@ impl<'a> Inliner<'a> {
                 });
             }
             StmtKind::If { arms, otherwise } => {
-                self.conditional(arms, otherwise.as_deref(), copies, depth, span, out)
+                self.conditional(arms, otherwise.as_deref(), copies, depth + 1, span, out)
             }
             StmtKind::Case {
                 kind,
                 selector,
                 items,
             } => {
-                let kind = self.case(*kind, selector, items, copies, depth, out);
+                let kind = self.case(*kind, selector, items, copies, depth + 1, out);
                 out.push(Stmt { kind, span });
             }
             StmtKind::Task(task) => {
@@ -5470,7 +5525,9 @@ impl<'a> Inliner<'a> {
                     span,
                 });
             }
-            StmtKind::Loop(loop_stmt) => self.loop_statement(loop_stmt, copies, depth, span, out),
+            StmtKind::Loop(loop_stmt) => {
+                self.loop_statement(loop_stmt, copies, depth + 1, span, out)
+            },
         }
     }
 
@@ -5878,6 +5935,17 @@ impl<'a> Inliner<'a> {
             return Expr::invalid(span);
         }
         let function = self.module[id].clone();
+        let body_depth = inlined_body_depth(&function.statement);
+        if depth.saturating_add(body_depth) > MAX_INLINED_STATEMENT_DEPTH {
+            self.error(
+                span,
+                format!(
+                    "inlining this analog function would make statements nest more than {MAX_INLINED_STATEMENT_DEPTH} levels deep"
+                ),
+            );
+            self.calls -= 1;
+            return Expr::invalid(span);
+        }
         let mut inner: Copies = HashMap::new();
         let result = self.copy(function.result, span, depth);
         inner.insert(function.result, result);
