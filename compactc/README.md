@@ -64,16 +64,20 @@ parameters with their ranges and exclusions, `integer` and `real` variables,
 and named branches. What is parsed of the analog block are `analog` and
 `analog initial`, each with one statement or a `begin ... end` block; named
 and nested blocks, with the variables a named block declares; `if`, `else if`
-and `else`; `case` with `default`; assignments to variables; and
-contributions `I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to
-a net and the ground, or from one net to another. The expressions they hold
+and `else`; `case` with `default`; the loops `repeat (n)`, `while (c)` and
+`for (i = a; c; i = b)`; assignments to variables; and contributions
+`I(a, b) <+ expr;` and `V(a, b) <+ expr;` to a named branch, to a net and the
+ground, or from one net to another. An `analog function` declaration is read
+with the `input`, `output` and `inout` declarations of its arguments, the
+`parameter`, `integer` and `real` declarations of its body, and its
+statement, as the statement of an analog block is. The expressions they hold
 take the operators, the mathematical functions, the analog operators such as
 `ddt` and `limexp`, the system functions such as `$vt` and `$param_given`,
-and the system task enables `$strobe("x is %g", x);` and `$finish;`, with
-their arguments. Which name stands for a parameter, a variable, a branch or
-an access function is not decided at this stage. Loops, event controls,
-indirect contributions, arrays and `analog function` declarations are
-reported as unsupported and kept in the tree. Both stages are written from
+and the calls of the analog functions of the module. Statements can also
+invoke system tasks such as `$strobe("x is %g", x);` and `$finish;`. Name
+resolution follows parsing. `forever` loops, `return` statements, event
+controls, indirect contributions and elements of arrays are reported as
+unsupported and kept in the tree. Both stages are written from
 the published Accellera Verilog-AMS Language Reference Manual and cite its
 clauses.
 
@@ -124,13 +128,37 @@ declarations and a statement the parser could not read are reported the same
 way. The models under `tests/fixtures/analog` pass through all three stages
 with no diagnostic.
 
+An analog function (4.7) is typed as an analog block of its own: its
+arguments take their types from the declarations of its body (4.7.1), the
+variable it returns through is named after it (4.7.2.1), it reads no
+variable, net or branch of the module, and what it shall not use is reported
+where it stands: an access function (4.7.1), an analog operator (4.5.15), a
+contribution or a named block (4.7.1). A call takes one argument per
+argument of the function, in the order they are declared, and a variable
+alone where the argument is an `output` or an `inout` one (4.7.2.2,
+4.7.2.3). A function that calls itself, directly or through other analog
+functions, is reported at the call (4.7.3). Each inlined call gets its own
+variables. Arguments bind in declaration order. An `output` starts at zero
+and an `inout` starts with the value of its actual argument. At return, each
+output and each inout assigned on the executed path is written back
+(4.7.2.2–4.7.2.3). AD differentiates the inlined body. Calls in an `else if`
+condition or a short-circuited operand run when evaluation reaches them.
+Logical and conditional expressions containing an analog operator evaluate
+all their operands (4.2.3). A module may have 1024 bodies inlined in all
+and calls nested 32 deep. A call beyond either limit gets a diagnostic.
+The fixtures `smooth_abs.va`, `horner.va` and `soft_step.va` cover a function with an
+`output` argument, one with an `inout` argument and local variables, nested
+calls and one function called at two places; `tests/ad.rs` finds the stamp
+of `soft_step.va` the same as that of the model with its functions written
+out, within 1e-12 relative.
+
 **System names.** The stages accept the system functions `$vt`,
 `$temperature`, `$param_given`, `$simparam("name" [, default])` (9.15) and
 `$mfactor` (6.3.6, 9.18); the display tasks `$strobe`, `$display` and
 `$write` (9.4.1); the severity tasks `$info`, `$warning`, `$error` and
-`$fatal` (9.7.3), whose first argument, when it is not a string, is the
-finish number and is not kept; and `$finish` and `$stop` (9.7.1-9.7.2),
-whose number of diagnostics is typed and not kept. A string argument gives
+`$fatal` (9.7.3); and `$finish` and `$stop` (9.7.1-9.7.2). Calls in task
+arguments run in argument order, including in the optional finish number
+that OSDI omits. A string argument gives
 its text with the escape sequences of 9.4.2, and the format specifications
 `%d`, `%h` and `%o` for an integer and `%e`, `%f` and `%g` for a real, in
 either case, with C flags, width and precision. Width and precision may each
@@ -200,6 +228,23 @@ input. The slope of `pow(x, y)` over `x` is zero where an exponent known only
 when the model runs is zero, so that a parameter exponent of zero or one has
 a finite second derivative at a base of zero. A `ddx` with respect to the flow of a branch, and one whose first
 argument holds `ddt`, are reported where they stand.
+
+`compactc::ad` unrolls each loop by lowering its body once per iteration
+(5.9). A `repeat` count is evaluated once and
+rounded like an integer assignment (4.2.1.1, 5.9.1). A `while` or `for`
+condition is evaluated at every test, including the final false test. A
+bound may use constants, variables assigned from constants, and `$vt` at an
+explicit constant temperature. A bound that depends on a branch signal, an
+overridable module parameter, the circuit temperature, `$mfactor`, or a
+simulator parameter produces a diagnostic naming the dependency at the loop.
+The compiler counts iterations across all loops, including nested loops, and
+reports the loop that would exceed the module limit of 1024. The semantic
+stage reports analog operators (4.5.15) and contributions (5.9) in loops.
+An unrolled iteration can assign variables, branch, call functions and issue
+system tasks. The fixtures `for_series.va`, `repeat_series.va` and
+`while_series.va` sum a series with each kind of loop, and `tests/ad.rs`
+checks their current and stamp against closed forms, including nested loops
+over a call.
 
 The noise sources of a module are nodes of the same DAG, apart from its
 contributions: `Lowered::noise_sources` gives each with the branch it is
@@ -274,9 +319,9 @@ A for an electrical branch and W for a thermal one. Its residual units are
 those of the potential (V, K) for a potential source, a switched source or an
 unsourced probe, and those of the flow for a flow source. Each Jacobian entry
 is the derivative of one residual with respect to an independent voltage or
-current, as `ad::Jacobian` stamps it (§2.4). `setup_model` and `setup_instance` fill in the default of every
-parameter that was not given and report a value outside the ranges of its
-parameter by its index in the table (§5.8, §6.8.1). A default and a bound
+current, as `ad::Jacobian` stamps it (§2.4). `setup_model` and
+`setup_instance` fill in defaults for public parameters and report an
+out-of-range value by its index in the table (§5.8, §6.8.1). A default and a bound
 are constant expressions evaluated as the model is set up, so a default may
 name the parameters declared before it and takes the values they were given.
 The `analog initial` blocks run in source order on fresh instance storage
@@ -290,7 +335,11 @@ To use a changed
 parameter or temperature, set up a fresh instance (§3.3). The semantic stage
 reports contributions, access functions and analog operators in initial
 blocks at their source locations (5.2.1).
-A parameter is a model parameter unless the attribute `type` marks it an
+Only module-scope parameters appear in the OSDI parameter table. A function or
+block parameter takes its value from its initializer, including any overrides
+of module parameters it reads (LRM 4.7.1, 5.3.2). A local range violation
+sets the fatal flag during instance setup because the local has no table index.
+A module parameter is a model parameter unless the attribute `type` marks it an
 instance parameter, `(* type = "instance" *) parameter real rs = 1;`
 (§6.2.7), and `$param_given` says whether the model line or the instance
 line gave it. The `desc` and `units` attributes give the description and the
@@ -372,20 +421,22 @@ compilation leaves nothing at the output path: the library is made beside it
 and moved into place once it exists.
 
 The tests under `tests/codegen.rs` compile `tests/fixtures/osdi/resistor.va`,
-`tests/fixtures/osdi/initialized_resistor.va`, the capacitor under
-`tests/fixtures/analog`, `tests/fixtures/osdi/diode.va` and the two fixtures
-with noise, `noisy_resistor.va` and `noisy_diode.va`, with the host compiler.
-That diode has the junction of `diode.va` behind a series resistance that is
-an instance parameter, at an internal node which is a row and a column of the
-Jacobian. The tests open each library with `Library` and check the names,
-the unknowns, the entries and the parameters of the descriptor; through
-`Device`, the defaults, the overrides on the model line and on the instance
-line, and a value outside the range of its parameter; the residuals and the
-Jacobians against closed forms the test computes on its own at biases on both
-sides of the barrier and at 273.15, 300.15, 350 and 400 kelvin;
-`check_jacobian` at those biases; that the libraries need only the C runtime
-and libm; and that a source error and a missing or failing compiler leave no
-file. They need no ngspice.
+`tests/fixtures/osdi/initialized_resistor.va`, the capacitor under `tests/fixtures/analog`, `tests/fixtures/osdi/diode.va`,
+the six fixtures with analog functions and loops under
+`tests/fixtures/analog`, and the two fixtures with noise, `noisy_resistor.va`
+and `noisy_diode.va`, with the host compiler. That diode has the junction of `diode.va` behind a
+series resistance that is an instance parameter, at an internal node which is
+a row and a column of the Jacobian. The tests open each library with
+`Library` and check the names, the unknowns, the entries and the parameters
+of the descriptor; through `Device`, the defaults, the overrides on the model
+line and on the instance line, and a value outside the range of its
+parameter; the residuals and the Jacobians against closed forms the test
+computes on its own at biases on both sides of the barrier and at 273.15,
+300.15, 350 and 400 kelvin; `check_jacobian` at those biases; that the
+libraries need only the C runtime and libm; that `check_jacobian` finds no
+failed entry at biases on both sides of every condition the fixtures with
+functions and loops hold, away from their kinks; and that a source error and
+a missing or failing compiler leave no file. They need no ngspice.
 
 The resistor of `initialized_resistor.va` takes its conductance from two
 `analog initial` blocks: the first gives `x = p * $temperature` from an

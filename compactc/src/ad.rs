@@ -102,6 +102,29 @@
 //! negative. The logical operators (4.2) are lowered the same way, as each
 //! stops at the operand that settles it.
 //!
+//! # Loops
+//!
+//! A loop (5.9) is unrolled: its statement is lowered once for each time
+//! the loop runs it, from the first assignment and the condition of a `for`
+//! loop, from the condition of a `while` loop, or from the count of a
+//! `repeat` loop, which is read once, before the loop (5.9.1). A loop counts
+//! as it does when the circuit is biased only where its count and its
+//! condition depend on nothing but constants and on the variables the analog
+//! block assigns from them, with the operators, the mathematical functions
+//! and the selections of the DAG over constants evaluated as the DAG
+//! evaluates them. One that reads a branch signal depends on the bias, and
+//! one that reads a module parameter depends on the instance, which can
+//! override its default (3.4). Local parameters take their values from
+//! their initializers (4.7.1, 5.3.2). The lowering names any runtime
+//! dependencies at the loop, including `$mfactor` and simulation parameters. The loops
+//! of a module may run [`MAX_ITERATIONS`] iterations in all, a loop nested
+//! in another counting each of its own with those of the one around it; past
+//! that, a loop is reported and left out. The semantic stage reports a
+//! contribution in a loop (5.9) and an analog operator in one (4.5.15)
+//! before this stage. Each iteration lowers its assignments, conditionals,
+//! inlined function bodies and system tasks in execution order. The tests unroll the three
+//! fixtures with loops against closed forms, and nested loops over a call.
+//!
 //! # Setup values
 //!
 //! The `analog initial` blocks of a module run once, before the simulation,
@@ -374,17 +397,23 @@
 //! [`Lowered::setup_values`]: Lowered::setup_values
 //! [`Input::Setup`]: Input::Setup
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Index;
 
 pub use crate::preproc::{Diagnostic, Diagnostics, Kind, Preprocessed, Span};
 use crate::sema::NodeId as CircuitNode;
 use crate::sema::{
-    AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, MathFunction,
-    Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt, StmtKind, Task, Terminal, Type,
-    UnaryOp, VarId,
+    AnalogOperator, BinaryOp, BranchId, CaseItem, CaseKind, Expr, ExprKind, Function, LoopKind,
+    LoopStmt, MathFunction, Module, Number, Orientation, ParamId, Part, Probe, Side, Stmt,
+    StmtKind, Task, Terminal, Type, UnaryOp, VarId,
 };
 pub use crate::sema::{Format, NoiseFunction, SimParamId, TaskKind};
+
+/// How many iterations the loops of a module may run in all, counted as
+/// the lowering unrolls them: one for every time any loop runs its
+/// statement, with the loops it is nested in. Past this many, a loop is
+/// reported where it stands and left out.
+pub const MAX_ITERATIONS: usize = 1024;
 
 /// The Boltzmann constant, in J/K: `P_K` of `constants.vams`, exact in the
 /// SI. `$vt` multiplies a temperature by it (Accellera Verilog-AMS LRM,
@@ -394,6 +423,10 @@ const P_K: f64 = 1.380649e-23;
 /// The elementary charge, in C: `P_Q` of `constants.vams`, exact in the SI.
 /// `$vt` divides by it (Accellera Verilog-AMS LRM, clause 9).
 const P_Q: f64 = 1.602176634e-19;
+
+fn thermal_voltage(temperature: f64) -> f64 {
+    P_K * temperature / P_Q
+}
 
 /// Settings of a lowering pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -944,7 +977,7 @@ impl Lowered {
                     Some(temp) => value(*temp),
                     None => inputs.get(Input::Temperature),
                 };
-                P_K * temperature / P_Q
+                thermal_voltage(temperature)
             }
             NodeKind::Round(operand) => value(*operand).round(),
             NodeKind::Trunc(operand) => value(*operand).trunc(),
@@ -1006,6 +1039,7 @@ impl Differentiated {
         let mut roots = roots.clone();
         let mut builder = Builder::over(module, self.lowered);
         let env = vec![None; module.vars.len()];
+        builder.bind_local_params(&env);
         let nodes = expressions
             .iter()
             .map(|expr| {
@@ -1288,6 +1322,19 @@ struct Builder<'a> {
     noise: Vec<NoiseSource>,
     messages: Vec<Message>,
     guards: Vec<Guard>,
+    /// Defaults of scoped parameters, indexed by their lexical binding.
+    /// Only module parameters are independent inputs to the device.
+    local_params: HashMap<ParamId, Form>,
+    /// The iterations of loops unrolled so far.
+    unrolled: usize,
+    /// Set once a loop has been reported for running past [`MAX_ITERATIONS`],
+    /// so that the loops nested in it and around it are not reported too.
+    /// Every later loop that needs another iteration is left out unreported:
+    /// the one report is an error, so no model is made of what is left.
+    exhausted: bool,
+    /// The value of a node that depends on nothing but constants, once
+    /// asked for: `None` when it reads an input or has no defined value.
+    constants: HashMap<NodeId, Option<f64>>,
     /// For each variable, what the `analog initial` blocks made of it, when
     /// they assign it.
     setup: Vec<Option<Setup>>,
@@ -1320,6 +1367,10 @@ impl<'a> Builder<'a> {
             noise: Vec::new(),
             messages: Vec::new(),
             guards: Vec::new(),
+            local_params: HashMap::new(),
+            unrolled: 0,
+            exhausted: false,
+            constants: HashMap::new(),
             setup: vec![None; module.vars.len()],
             initial: false,
             probes: Vec::new(),
@@ -1344,6 +1395,7 @@ impl<'a> Builder<'a> {
         // variable with is computed once, when an instance is set up.
         self.initial = true;
         let mut env: Env = vec![None; self.module.vars.len()];
+        self.bind_local_params(&env);
         for block in self.module.analog_initial() {
             self.statement(&block.statement, &mut env);
         }
@@ -1419,6 +1471,10 @@ impl<'a> Builder<'a> {
             noise,
             messages,
             guards: Vec::new(),
+            local_params: HashMap::new(),
+            unrolled: 0,
+            exhausted: false,
+            constants: HashMap::new(),
             setup,
             initial: false,
             probes: Vec::new(),
@@ -1675,6 +1731,7 @@ impl<'a> Builder<'a> {
                 }
                 self.choose(&conditions, &branches, fallback, env, stmt.span);
             }
+            StmtKind::Loop(loop_stmt) => self.unroll(loop_stmt, env, stmt.span),
             StmtKind::Task(task) if self.initial => {
                 self.unsupported(
                     task.span,
@@ -1692,6 +1749,220 @@ impl<'a> Builder<'a> {
                 );
             }
         }
+    }
+
+    /// Unrolls a loop (Accellera Verilog-AMS LRM, 5.9): its statement is
+    /// lowered once for each time the loop runs it, from the first
+    /// assignment and the condition of a `for` loop, from the condition of
+    /// a `while` loop, or from the count of a `repeat` loop, which is read
+    /// once, before the loop (5.9.1). A loop counts as it does when the
+    /// circuit is biased only where its count and its condition depend on
+    /// nothing but constants: one that reads a branch signal or a
+    /// parameter is reported where it stands and not unrolled, as the
+    /// bias is unknown until the circuit is solved and an instance gives a
+    /// parameter its value (3.4). So is one that, with the loops it is
+    /// nested in, runs more than [`MAX_ITERATIONS`] iterations.
+    fn unroll(&mut self, loop_stmt: &LoopStmt, env: &mut Env, span: Span) {
+        if let Some(initial) = &loop_stmt.initial {
+            self.statement(initial, env);
+        }
+        let keyword = loop_stmt.kind.as_str();
+        let mut remaining = match loop_stmt.kind {
+            LoopKind::Repeat => {
+                let Some(count) = self.loop_test(loop_stmt, env, span, "count") else {
+                    return;
+                };
+                Some(count.max(0.0) as usize)
+            }
+            LoopKind::While | LoopKind::For => None,
+        };
+        loop {
+            match &mut remaining {
+                Some(0) => return,
+                Some(n) => *n -= 1,
+                None => match self.loop_test(loop_stmt, env, span, "condition") {
+                    None | Some(0.0) => return,
+                    Some(_) => {}
+                },
+            }
+            if self.unrolled == MAX_ITERATIONS {
+                if !self.exhausted {
+                    self.exhausted = true;
+                    self.unsupported(
+                        span,
+                        format!(
+                            "the `{keyword}` loop, with the loops it is nested in, would run more than {MAX_ITERATIONS} iterations in all, more than the lowering unrolls, and it is left out"
+                        ),
+                    );
+                }
+                return;
+            }
+            self.unrolled += 1;
+            self.statement(&loop_stmt.body, env);
+            if let Some(step) = &loop_stmt.step {
+                self.statement(step, env);
+            }
+        }
+    }
+
+    /// Evaluate a repeat count once or a while/for condition at each test.
+    fn loop_test(
+        &mut self,
+        loop_stmt: &LoopStmt,
+        env: &mut Env,
+        span: Span,
+        part: &str,
+    ) -> Option<f64> {
+        for step in &loop_stmt.condition_steps {
+            self.statement(step, env);
+        }
+        let form = self.expr(&loop_stmt.condition, env);
+        let node = self.plain(
+            form,
+            &format!("is the {part} of the `{}` loop", loop_stmt.kind.as_str()),
+            loop_stmt.condition.span,
+        )?;
+        let value = self.known(node);
+        if value.is_none() {
+            self.uncountable(loop_stmt, node, part, span);
+        }
+        value
+    }
+
+    /// Reports a loop whose `part` reads what the lowering cannot evaluate
+    /// when the module is compiled, naming what it reads.
+    fn uncountable(&mut self, loop_stmt: &LoopStmt, node: NodeId, part: &str, span: Span) {
+        let keyword = loop_stmt.kind.as_str();
+        let mut bias = false;
+        let mut parameters: Vec<&str> = Vec::new();
+        let mut sim_params = BTreeSet::new();
+        let mut multiplier = false;
+        let mut temperature = false;
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            let node = self.loop_value(node);
+            if std::mem::replace(&mut seen[node.0], true) {
+                continue;
+            }
+            match self.nodes[node.0].kind {
+                NodeKind::Input(Input::Probe { .. }) => bias = true,
+                NodeKind::Input(Input::Mfactor) => multiplier = true,
+                NodeKind::Input(Input::SimParam(id)) | NodeKind::SimParamGiven(id) => {
+                    sim_params.insert(self.module.sim_params[id.0].param.as_str());
+                }
+                NodeKind::Input(Input::Param(id) | Input::Given(id)) => {
+                    let name = self.module[id].name.name.as_str();
+                    if !parameters.contains(&name) {
+                        parameters.push(name);
+                    }
+                }
+                NodeKind::Input(Input::Temperature) | NodeKind::Vt { temp: None } => {
+                    temperature = true
+                }
+                ref kind => stack.extend(kind.operands()),
+            }
+        }
+        let mut depends = Vec::new();
+        if bias {
+            depends.push("the bias, through a branch signal".to_owned());
+        }
+        for name in &parameters {
+            depends.push(format!(
+                "the parameter `{name}`, whose value an instance gives"
+            ));
+        }
+        if multiplier {
+            depends.push("the instance multiplier `$mfactor`".to_owned());
+        }
+        for name in sim_params {
+            depends.push(format!("the simulation parameter `{name}`"));
+        }
+        if temperature {
+            depends.push("the temperature of the circuit".to_owned());
+        }
+        let message = if depends.is_empty() {
+            format!(
+                "the `{keyword}` loop has a {part} the lowering cannot evaluate when the module is compiled, and it is not unrolled"
+            )
+        } else {
+            format!(
+                "the `{keyword}` loop depends on {}, so the lowering cannot count its iterations when the module is compiled, and it is not unrolled",
+                depends.join(" and ")
+            )
+        };
+        self.unsupported(span, message);
+    }
+
+    /// For compile-time loop counting, follow an instance setup value
+    /// back to its defining expression. A constant initializer is known,
+    /// and an override or temperature dependency must still be diagnosed.
+    fn loop_value(&self, node: NodeId) -> NodeId {
+        match self.nodes[node.0].kind {
+            NodeKind::Input(Input::Setup(var)) => {
+                self.setup[var.0]
+                    .expect("setup input has an initializer")
+                    .value
+            }
+            _ => node,
+        }
+    }
+
+    /// The value of `node` when everything it reads is a constant, as the
+    /// evaluation computes it: what lets the lowering count the iterations
+    /// of a loop. `None` when it reads an input of the circuit or of the
+    /// instance, or when its value is not finite. The pass follows no
+    /// recursion, however deep the DAG.
+    fn known(&mut self, root: NodeId) -> Option<f64> {
+        if let Some(known) = self.constants.get(&root) {
+            return *known;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((node, ready)) = stack.pop() {
+            if self.constants.contains_key(&node) {
+                continue;
+            }
+            let kind = self.nodes[self.loop_value(node).0].kind.clone();
+            if !ready {
+                stack.push((node, true));
+                stack.extend(kind.operands().into_iter().map(|operand| (operand, false)));
+                continue;
+            }
+            let known = |operand: NodeId| self.constants.get(&operand).copied().flatten();
+            let value = match kind {
+                NodeKind::Const(value) => Some(value),
+                NodeKind::Input(_) | NodeKind::SimParamGiven(_) => None,
+                NodeKind::Vt { temp } => temp.and_then(known).map(thermal_voltage),
+                NodeKind::Unary { op, operand } => known(operand).map(|x| match op {
+                    UnaryOp::Minus => -x,
+                    UnaryOp::LogicalNot => f64::from(x == 0.0),
+                    _ => f64::NAN,
+                }),
+                NodeKind::Binary { op, lhs, rhs } => {
+                    known(lhs).zip(known(rhs)).map(|(a, b)| binary(op, a, b))
+                }
+                NodeKind::Select {
+                    condition,
+                    then,
+                    otherwise,
+                } => match known(condition) {
+                    Some(0.0) => known(otherwise),
+                    Some(_) => known(then),
+                    None => None,
+                },
+                NodeKind::Function { function, args } => args
+                    .iter()
+                    .map(|arg| known(*arg))
+                    .collect::<Option<Vec<f64>>>()
+                    .map(|args| math(function, &args)),
+                NodeKind::Limexp(operand) => known(operand).map(limexp),
+                NodeKind::Round(operand) => known(operand).map(f64::round),
+                NodeKind::Trunc(operand) => known(operand).map(f64::trunc),
+            };
+            self.constants
+                .insert(node, value.filter(|value| value.is_finite()));
+        }
+        self.constants.get(&root).copied().flatten()
     }
 
     /// A system task that reports or ends the simulation (Accellera
@@ -2087,11 +2358,27 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// A local parameter reads its initializer, including any overridden
+    /// module parameters. Bind in declaration order so a default can refer
+    /// to earlier locals without recursively expanding their expressions.
+    fn bind_local_params(&mut self, env: &Env) {
+        for (index, param) in self.module.params.iter().enumerate() {
+            if param.depth != 0 {
+                let value = self.expr(&param.default, env);
+                self.local_params.insert(ParamId(index), value);
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &Expr, env: &Env) -> Form {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Const(number) => Form::of(self.constant(number, span)),
-            ExprKind::Param(id) => Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span)),
+            ExprKind::Param(id) => {
+                self.local_params.get(id).copied().unwrap_or_else(|| {
+                    Form::of(self.intern(NodeKind::Input(Input::Param(*id)), span))
+                })
+            }
             ExprKind::Var(id) => match env.get(id.0).copied().flatten() {
                 Some(form) => form,
                 None => Form::of(self.setup_input(*id).unwrap_or(self.zero)),
@@ -2460,8 +2747,16 @@ impl<'a> Builder<'a> {
             Function::Temperature => {
                 Form::of(self.intern(NodeKind::Input(Input::Temperature), span))
             }
+            Function::ParamGiven(id) if self.local_params.contains_key(&id) => Form::of(self.zero),
             Function::ParamGiven(id) => {
                 Form::of(self.intern(NodeKind::Input(Input::Given(id)), span))
+            }
+            Function::User(_) => {
+                self.unsupported(
+                    span,
+                    "a call of an analog function stands in the HIR: the semantic stage inlines every call, and the lowering takes none",
+                );
+                Form::zero()
             }
             Function::Mfactor => Form::of(self.intern(NodeKind::Input(Input::Mfactor), span)),
             Function::SimParam(id) => {
