@@ -5166,6 +5166,38 @@ fn nested_calls_in_loop_conditions_expand_one_body_per_call_site() {
 }
 
 #[test]
+fn inlining_rejects_combined_statement_depth_beyond_the_parser_limit() {
+    // Each function is individually below the parser's 128-level limit.
+    // Their nested bodies exceed it only when the inner call is expanded.
+    let nested = |statement: &str| {
+        format!(
+            "{}{}",
+            "if (v) begin ".repeat(55),
+            format!("{statement} {}", "end ".repeat(55))
+        )
+    };
+    let functions = format!(
+        concat!(
+            "analog function integer inner; input v; integer v; begin {} end endfunction\n",
+            "analog function integer outer; input v; integer v; begin {} end endfunction\n"
+        ),
+        nested("inner = 1;"),
+        nested("outer = inner(v);")
+    );
+    let text = with_functions(&functions, "x = outer(1);");
+    let (_, _, analyzed) = lower("inline-depth.va", &text);
+    let diagnostics: Vec<_> = analyzed.diagnostics().iter().collect();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == Kind::Unsupported
+                && diagnostic.message.contains("statements nest more than 128 levels deep")
+        }),
+        "{}",
+        analyzed.render(&lower("inline-depth.va", &text).0)
+    );
+}
+
+#[test]
 fn system_tasks_are_lowered_with_their_message_and_its_formats() {
     let text = framed(concat!(
         "    $strobe(\"v=%g id=%e\", V(a), r);\n",
